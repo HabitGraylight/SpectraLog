@@ -66,3 +66,21 @@ sandbox_fusion:
   max_concurrent: 64
   # Max memory limit for each sandbox process in MB
   memory_limit_mb: 1024
+
+# SpectraLog: Manifold Health Reward configuration
+manifold_health:
+  # Enable manifold-based reward shaping
+  enable: false
+  # Logarithmic gain coefficient for spectral reward
+  # Formula: spectral_reward = alpha * log(rank_eff + 1)
+  # Recommended range: 0.05 to 0.2
+  alpha: 0.0
+
+# SpectraLog: response and effective-rank logging
+response_logging:
+  # Enable JSONL logging for prompt/response/rank_eff
+  enable: false
+  # Base path for log file. Worker pid suffix is appended automatically.
+  path: null
+  # Max records per worker. 0 means unlimited.
+  max_records: 0

@@ -160,6 +160,14 @@ class ActorConfig(BaseConfig):
     tau_neg: float = 1.05
     calculate_entropy: bool = False
     use_kl_loss: bool = False
+    # SpectraLog: Spectral regularization coefficient for Jacobian smoothing
+    spectral_lambda: float = 0.0
+    # SpectraLog: Enable dynamic spectral lambda based on gradient norm ratio
+    spectral_dynamic_lambda: bool = False
+    # SpectraLog: eta in lambda = eta * ||grad(policy)|| / (||grad(spectral)|| + eps)
+    spectral_dynamic_eta: float = 0.1
+    # SpectraLog: epsilon for dynamic lambda denominator stability
+    spectral_dynamic_eps: float = 1e-8
     # Whether to enable PrefixGrouper-based shared-prefix forward
     use_prefix_grouper: bool = False
     use_torch_compile: bool = True

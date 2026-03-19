@@ -51,6 +51,22 @@ tau_neg: 1.05
 # Whether to freeze vision model, if set true, it will be freeze vision model
 freeze_vision_tower: false
 
+# SpectraLog: Spectral regularization coefficient for Jacobian smoothing (Policy Loss regularization)
+# Set to 0.0 to disable (default, no performance overhead)
+# Recommended range: 1e-4 to 1e-3
+spectral_lambda: 0.0
+
+# SpectraLog: Use dynamic lambda based on gradient norm ratio
+# lambda = eta * ||grad(policy)|| / (||grad(spectral)|| + eps)
+spectral_dynamic_lambda: false
+
+# SpectraLog: eta multiplier for dynamic lambda
+# Recommended range: 0.05 to 0.2
+spectral_dynamic_eta: 0.1
+
+# SpectraLog: epsilon for denominator stability in dynamic lambda
+spectral_dynamic_eps: 1e-8
+
 # policy loss config
 policy_loss:
 

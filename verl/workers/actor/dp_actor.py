@@ -111,7 +111,7 @@ class DataParallelPPOActor(BasePPOActor):
             )
 
     def _forward_micro_batch(
-        self, micro_batch: dict[str, torch.Tensor], temperature: float, calculate_entropy: bool = False
+        self, micro_batch: dict[str, torch.Tensor], temperature: float, calculate_entropy: bool = False, return_hidden_states: bool = False
     ) -> dict[str, torch.Tensor]:
         """
         Returns:
@@ -121,9 +121,12 @@ class DataParallelPPOActor(BasePPOActor):
                     entropys: (bs, response_len)
                 if calculate_sum_pi_squared is False:
                     sum_pi_squared: (bs, response_len)
+                if return_hidden_states is True:
+                    hidden_states: (bs, response_len, hidden_size)
         """
         calculate_sum_pi_squared = self.config.get("calculate_sum_pi_squared", False)
         sum_pi_squared_checkpointing = self.config.get("sum_pi_squared_checkpointing", False)
+        hidden_states = None
         # PrefixGrouper path for shared-prefix optimization
         if self.use_prefix_grouper:
             can_use_pg = (
@@ -240,6 +243,9 @@ class DataParallelPPOActor(BasePPOActor):
                 if self.use_fused_kernels:
                     extra_args["temperature"] = temperature
                     extra_args["return_dict"] = True
+                if return_hidden_states and not self.use_fused_kernels:
+                    extra_args["output_hidden_states"] = True
+                    extra_args["return_dict"] = True
 
                 output = self.actor_module(
                     input_ids=input_ids_rmpad,
@@ -257,6 +263,11 @@ class DataParallelPPOActor(BasePPOActor):
                 else:
                     logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
                     logits_rmpad.div_(temperature)
+
+                    # Extract hidden states if requested
+                    if return_hidden_states:
+                        # Get last layer hidden states: (total_nnz, hidden_size)
+                        hidden_states_rmpad = output.hidden_states[-1].squeeze(0)
 
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                     inplace_backward = True
@@ -307,6 +318,13 @@ class DataParallelPPOActor(BasePPOActor):
                         sum_pi_squared_rmpad = gather_outputs_and_unpad(
                             sum_pi_squared_rmpad, gather_dim=0, unpad_dim=0, padding_size=pad_size
                         )
+                    if return_hidden_states:
+                        hidden_states_rmpad = gather_outputs_and_unpad(
+                            hidden_states_rmpad,
+                            gather_dim=0,
+                            unpad_dim=0,
+                            padding_size=pad_size,
+                        )
 
                 if is_mask_all_zero:
                     log_probs = log_probs[:0]
@@ -328,6 +346,14 @@ class DataParallelPPOActor(BasePPOActor):
                         batch=batch_size,
                         seqlen=seqlen,
                     )
+                if return_hidden_states:
+                    # Pad hidden_states back: (bsz, seqlen, hidden_size)
+                    full_hidden_states = pad_input(
+                        hidden_states=hidden_states_rmpad,
+                        indices=indices,
+                        batch=batch_size,
+                        seqlen=seqlen,
+                    )
                 full_log_probs = pad_input(
                     hidden_states=log_probs.unsqueeze(-1),
                     indices=indices,
@@ -341,12 +367,18 @@ class DataParallelPPOActor(BasePPOActor):
                 if calculate_sum_pi_squared:
                     # (bsz, response_length)
                     sum_pi_squared = full_sum_pi_squared.squeeze(-1)[:, -response_length - 1 : -1]
+                if return_hidden_states:
+                    # Extract response part: (bsz, response_length, hidden_size)
+                    hidden_states = full_hidden_states[:, -response_length - 1 : -1, :]
                 log_probs = full_log_probs.squeeze(-1)[:, -response_length - 1 : -1]  # (bsz, response_length)
 
             else:  # not using rmpad and no ulysses sp
                 extra_args = {}
                 if self.use_fused_kernels:
                     extra_args["temperature"] = temperature
+                    extra_args["return_dict"] = True
+                if return_hidden_states and not self.use_fused_kernels:
+                    extra_args["output_hidden_states"] = True
                     extra_args["return_dict"] = True
 
                 output = self.actor_module(
@@ -367,6 +399,12 @@ class DataParallelPPOActor(BasePPOActor):
 
                     logits.div_(temperature)
                     logits = logits[:, -response_length - 1 : -1, :]  # (bsz, response_length, vocab_size)
+                    
+                    # Extract hidden states if requested
+                    if return_hidden_states:
+                        # Get last layer and slice to response part: (bsz, response_length, hidden_size)
+                        hidden_states = output.hidden_states[-1][:, -response_length - 1 : -1, :]
+                    
                     log_probs = logprobs_from_logits(logits, micro_batch["responses"])
                     if calculate_entropy:
                         if not self.config.entropy_checkpointing:
@@ -386,7 +424,62 @@ class DataParallelPPOActor(BasePPOActor):
                 outputs["entropys"] = entropy
             if calculate_sum_pi_squared:
                 outputs["sum_pi_squared"] = sum_pi_squared
+            if return_hidden_states and hidden_states is not None:
+                outputs["hidden_states"] = hidden_states
             return outputs
+
+    @staticmethod
+    def _calculate_spectral_efficiency_batch(h: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+        """
+        SpectraLog 核心算法：计算推理轨迹的有效秩（Effective Rank）
+        
+        使用协方差矩阵特征值方法，复杂度 O(D²)，适合 0.6B 模型（D=1024）
+        比 SVD 方法 O(L*D²) 快很多，尤其当序列长度 L 较大时
+        
+        Args:
+            h: 隐状态张量 [B, L, D]
+            eps: 数值稳定性常数
+            
+        Returns:
+            有效秩张量 [B]，范围通常在 [1, min(L, D)]
+        """
+        if h.dim() != 3:
+            raise ValueError(f"Expected hidden states with shape [B, L, D], but got {tuple(h.shape)}")
+
+        bsz, seq_len, _ = h.shape
+        if seq_len <= 1:
+            return torch.ones(bsz, device=h.device, dtype=h.dtype)
+
+        # 1. 中心化（聚焦流形形状）
+        h_centered = h - h.mean(dim=1, keepdim=True)
+        
+        # 2. 计算协方差矩阵 C = H^T * H / (L-1)，维度 [B, D, D]
+        cov = torch.matmul(h_centered.transpose(1, 2), h_centered) / max(seq_len - 1, 1)
+        
+        # 3. 特征值分解（eigvalsh 仅计算实对称矩阵的特征值，比 eig 快）
+        eigvals = torch.linalg.eigvalsh(cov)
+        eigvals = torch.clamp(eigvals, min=eps)
+        
+        # 4. 归一化为概率分布
+        probs = eigvals / torch.clamp(eigvals.sum(dim=-1, keepdim=True), min=eps)
+        
+        # 5. 计算谱熵并转化为有效秩
+        spectral_entropy = -torch.sum(probs * torch.log(probs), dim=-1)
+        return torch.exp(spectral_entropy)
+
+    def _compute_loss_grad_norm(self, loss: torch.Tensor) -> torch.Tensor:
+        """Compute L2 norm of gradients for a loss without touching .grad buffers."""
+        params = [p for p in self.actor_module.parameters() if p.requires_grad]
+        grads = torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+        norm_sq = None
+        for grad in grads:
+            if grad is None:
+                continue
+            grad_sq = grad.float().pow(2).sum()
+            norm_sq = grad_sq if norm_sq is None else norm_sq + grad_sq
+        if norm_sq is None:
+            return loss.new_tensor(0.0)
+        return torch.sqrt(norm_sq)
 
     def _optimizer_step(self):
         assert self.config.grad_clip is not None
@@ -451,6 +544,7 @@ class DataParallelPPOActor(BasePPOActor):
         micro_batch_size = data.meta_info["micro_batch_size"]
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         use_dynamic_bsz = data.meta_info["use_dynamic_bsz"]
+        compute_rank_eff = data.meta_info.get("compute_rank_eff", False)
         pad_token_id = data.meta_info.get("pad_token_id", 0)
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -472,24 +566,32 @@ class DataParallelPPOActor(BasePPOActor):
         log_probs_lst = []
         entropy_lst = []
         sum_pi_squared_lst = []
+        rank_eff_lst = []
         for micro_batch in micro_batches:
             micro_batch = micro_batch.to(get_device_id())
             model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch, "pad_token_id": pad_token_id}
             with torch.no_grad():
                 outputs = self._forward_micro_batch(
-                    model_inputs, temperature=temperature, calculate_entropy=calculate_entropy
+                    model_inputs,
+                    temperature=temperature,
+                    calculate_entropy=calculate_entropy,
+                    return_hidden_states=compute_rank_eff,
                 )
             log_probs_lst.append(outputs["log_probs"])
             if calculate_entropy:
                 entropy_lst.append(outputs["entropys"])
             if calculate_sum_pi_squared:
                 sum_pi_squared_lst.append(outputs["sum_pi_squared"])
+            if compute_rank_eff and "hidden_states" in outputs:
+                rank_eff_lst.append(self._calculate_spectral_efficiency_batch(outputs["hidden_states"].float()))
 
         log_probs = torch.concat(log_probs_lst, dim=0)
         if calculate_entropy:
             entropys = torch.concat(entropy_lst, dim=0)
         if calculate_sum_pi_squared:
             sum_pi_squared = torch.concat(sum_pi_squared_lst, dim=0)
+        if rank_eff_lst:
+            rank_eff = torch.concat(rank_eff_lst, dim=0)
 
         if use_dynamic_bsz:
             log_probs = restore_dynamic_batch(log_probs, batch_idx_list)
@@ -497,12 +599,16 @@ class DataParallelPPOActor(BasePPOActor):
                 entropys = restore_dynamic_batch(entropys, batch_idx_list)
             if calculate_sum_pi_squared:
                 sum_pi_squared = restore_dynamic_batch(sum_pi_squared, batch_idx_list)
+            if rank_eff_lst:
+                rank_eff = restore_dynamic_batch(rank_eff, batch_idx_list)
 
         outputs = {"log_probs": log_probs}
         if calculate_entropy:
             outputs["entropys"] = entropys
         if calculate_sum_pi_squared:
             outputs["sum_pi_squared"] = sum_pi_squared
+        if rank_eff_lst:
+            outputs["rank_eff"] = rank_eff
         return outputs
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
@@ -522,6 +628,8 @@ class DataParallelPPOActor(BasePPOActor):
             "old_log_probs",
             "advantages",
         ]
+        if "hidden_states" in data.batch.keys():
+            select_keys.append("hidden_states")
         if self.use_prefix_grouper and "prompts" in data.batch.keys():
             select_keys.append("prompts")
         if self.config.use_kl_loss:
@@ -548,6 +656,11 @@ class DataParallelPPOActor(BasePPOActor):
         mini_batches = data.split(self.config.ppo_mini_batch_size)
 
         on_policy = len(mini_batches) == 1 and self.config.ppo_epochs == 1
+        spectral_lambda = float(self.config.get("spectral_lambda", 0.0))
+        spectral_dynamic_lambda = bool(self.config.get("spectral_dynamic_lambda", False))
+        spectral_dynamic_eta = float(self.config.get("spectral_dynamic_eta", 0.1))
+        spectral_dynamic_eps = float(self.config.get("spectral_dynamic_eps", 1e-8))
+        enable_spectral_reg = spectral_lambda > 0 or spectral_dynamic_lambda
 
         metrics = {
             "actor/pg_loss": 0.0,
@@ -586,7 +699,10 @@ class DataParallelPPOActor(BasePPOActor):
 
                     # all return: (bsz, response_length)
                     outputs = self._forward_micro_batch(
-                        model_inputs, temperature=temperature, calculate_entropy=calculate_entropy
+                        model_inputs,
+                        temperature=temperature,
+                        calculate_entropy=calculate_entropy,
+                        return_hidden_states=enable_spectral_reg,
                     )
                     log_prob = outputs["log_probs"]
                     entropy = outputs["entropys"] if calculate_entropy else None
@@ -655,6 +771,39 @@ class DataParallelPPOActor(BasePPOActor):
                         policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
                         metrics["actor/kl_loss"] += kl_loss.detach().item() * loss_scale_factor
                         micro_batch_metrics["actor/kl_coef"] = self.config.kl_loss_coef
+
+                    if enable_spectral_reg:
+                        h_states = outputs.get("hidden_states", None)
+                        if h_states is not None:
+                            # Jacobian spectral smoothing proxy via Frobenius norm of hidden-state matrix.
+                            if h_states.dim() == 3:
+                                spectral_loss = torch.linalg.matrix_norm(h_states, ord="fro", dim=(-2, -1)).mean()
+                            else:
+                                spectral_loss = torch.norm(h_states, p="fro")
+
+                            spectral_lambda_to_use = spectral_lambda
+                            if spectral_dynamic_lambda:
+                                policy_grad_norm = self._compute_loss_grad_norm(policy_loss)
+                                spectral_grad_norm = self._compute_loss_grad_norm(spectral_loss)
+                                spectral_lambda_to_use = (
+                                    spectral_dynamic_eta
+                                    * policy_grad_norm
+                                    / (spectral_grad_norm + spectral_dynamic_eps)
+                                )
+                                micro_batch_metrics["actor/spectral_policy_grad_norm"] = policy_grad_norm.detach().item()
+                                micro_batch_metrics["actor/spectral_reg_grad_norm"] = spectral_grad_norm.detach().item()
+                                micro_batch_metrics["actor/spectral_dynamic_eta"] = spectral_dynamic_eta
+
+                            policy_loss = policy_loss + spectral_lambda_to_use * spectral_loss
+                            micro_batch_metrics["actor/spectral_loss"] = spectral_loss.detach().item()
+                            micro_batch_metrics["actor/spectral_lambda"] = float(
+                                spectral_lambda_to_use.detach().item()
+                                if torch.is_tensor(spectral_lambda_to_use)
+                                else spectral_lambda_to_use
+                            )
+                        else:
+                            micro_batch_metrics["actor/spectral_loss"] = 0.0
+                            micro_batch_metrics["actor/spectral_lambda"] = 0.0
 
                     if self.config.use_dynamic_bsz:
                         # relative to the dynamic bsz

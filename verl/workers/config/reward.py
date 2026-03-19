@@ -22,7 +22,13 @@ from verl.trainer.config.config import ModuleConfig
 
 from .rollout import RolloutConfig
 
-__all__ = ["SandboxFusionConfig", "RewardConfig", "RewardModelConfig"]
+__all__ = [
+    "SandboxFusionConfig",
+    "RewardConfig",
+    "RewardModelConfig",
+    "ManifoldHealthConfig",
+    "ResponseLoggingConfig",
+]
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -91,6 +97,36 @@ class RewardModelConfig(BaseConfig):
 
 
 @dataclass
+class ManifoldHealthConfig(BaseConfig):
+    """Configuration for SpectraLog Manifold Health Reward.
+
+    Args:
+        enable (bool): Whether to enable manifold-based reward shaping.
+        alpha (float): Logarithmic gain coefficient for spectral reward.
+            Formula: spectral_reward = alpha * log(rank_eff + 1)
+            Recommended range: 0.05 to 0.2
+    """
+
+    enable: bool = False
+    alpha: float = 0.0
+
+
+@dataclass
+class ResponseLoggingConfig(BaseConfig):
+    """Configuration for response/rank_eff logging.
+
+    Args:
+        enable (bool): Whether to enable JSONL logging for responses and rank_eff.
+        path (Optional[str]): Log path. Worker pid suffix is appended automatically.
+        max_records (int): Max number of records per worker. 0 means unlimited.
+    """
+
+    enable: bool = False
+    path: Optional[str] = None
+    max_records: int = 0
+
+
+@dataclass
 class RewardConfig(BaseConfig):
     _mutable_fields = BaseConfig._mutable_fields
 
@@ -103,3 +139,9 @@ class RewardConfig(BaseConfig):
 
     # sandbox fusion args
     sandbox_fusion: SandboxFusionConfig = field(default_factory=SandboxFusionConfig)
+
+    # SpectraLog: manifold health reward args
+    manifold_health: ManifoldHealthConfig = field(default_factory=ManifoldHealthConfig)
+
+    # SpectraLog: response and effective-rank logging args
+    response_logging: ResponseLoggingConfig = field(default_factory=ResponseLoggingConfig)

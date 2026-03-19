@@ -42,6 +42,25 @@ class NaiveRewardManager(AbstractRewardManager):
         self.num_examine = num_examine  # the number of batches of decoded responses to print to the console
         self.compute_score = compute_score or default_compute_score
         self.reward_fn_key = reward_fn_key  # Store the key for accessing the data source
+        self.enable_manifold_health_reward = False
+        self.manifold_alpha = 0.0
+        self.manifold_rank_base = 1.0
+
+    @staticmethod
+    def calculate_spectral_efficiency(h: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+        """Compute effective rank from hidden states h with shape [L, D]."""
+        if h.dim() != 2:
+            raise ValueError(f"Expected hidden states shape [L, D], but got {tuple(h.shape)}")
+        if h.size(0) <= 1:
+            return torch.tensor(1.0, device=h.device, dtype=h.dtype)
+
+        h_centered = h - h.mean(dim=0)
+        cov = torch.matmul(h_centered.t(), h_centered) / max(h.size(0) - 1, 1)
+        eigvals = torch.linalg.eigvalsh(cov)
+        eigvals = torch.clamp(eigvals, min=eps)
+        probs = eigvals / torch.clamp(eigvals.sum(), min=eps)
+        spectral_entropy = -torch.sum(probs * torch.log(probs))
+        return torch.exp(spectral_entropy)
 
     def __call__(self, data: DataProto, return_dict: bool = False) -> torch.Tensor | dict[str, Any]:
         """We will expand this function gradually based on the available datasets"""
@@ -96,6 +115,25 @@ class NaiveRewardManager(AbstractRewardManager):
                     reward_extra_info[key].append(value)
             else:
                 reward = score
+
+            if self.enable_manifold_health_reward:
+                rank_eff = None
+                if "rank_eff" in data_item.batch.keys():
+                    rank_eff = float(data_item.batch["rank_eff"].item())
+                elif "hidden_states" in data_item.batch.keys():
+                    hidden_states = data_item.batch["hidden_states"]
+                    if hidden_states.dim() == 3 and hidden_states.size(0) == 1:
+                        hidden_states = hidden_states.squeeze(0)
+                    rank_eff = self.calculate_spectral_efficiency(hidden_states.float()).item()
+                
+                if rank_eff is not None:
+                    # SpectraLog 奖励：对数增益公式（更稳定）
+                    import math
+                    spectral_reward = self.manifold_alpha * math.log(rank_eff + 1.0)
+                    reward = float(reward) + spectral_reward
+                    reward_extra_info["rank_eff"].append(rank_eff)
+                    reward_extra_info["spectral_reward"].append(spectral_reward)
+                    reward_extra_info["score_base"].append(float(score) if not isinstance(score, dict) else score["score"])
 
             reward_tensor[i, valid_response_length - 1] = reward
 

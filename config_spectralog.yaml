@@ -1,0 +1,50 @@
+# SpectraLog 配置文件
+# 使用方法: 在训练脚本末尾添加 --config-path /root/specralog --config-name config_spectralog
+
+# Actor 端：谱正则化（Jacobian Spectral Smoothing）
+actor_rollout_ref:
+  actor:
+    # 谱正则化系数（Policy Loss 正则项）
+    # 建议范围: 1e-4 ~ 1e-3
+    # 设为 0 则禁用（无性能开销）
+    spectral_lambda: 1e-4
+    
+    # 其他推荐配置（确保稳定训练）
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 2
+    use_kl_loss: true
+    kl_loss_coef: 0.001
+    entropy_coeff: 0.0
+
+# Reward 端：流形健康奖励（Manifold Health Reward）
+reward:
+  manifold_health:
+    # 是否启用流形奖励
+    enable: true
+    
+    # 对数增益系数
+    # 建议范围: 0.05 ~ 0.2
+    # 师兄推荐从 0.1 开始
+    alpha: 0.1
+
+# 训练超参数建议
+trainer:
+  # 确保有足够的训练轮次观察效果
+  total_epochs: 10
+  
+  # 增加测试频率以监控 rank_eff 演化
+  test_freq: 10
+  
+  # 日志记录
+  logger: '["console","wandb"]'
+
+# 数据配置（确保序列足够长以计算有效秩）
+data:
+  max_response_length: 512
+  max_prompt_length: 512
+  filter_overlong_prompts: true
+
+# 算法配置
+algorithm:
+  adv_estimator: grpo
+  use_kl_in_reward: false
