@@ -435,6 +435,11 @@ class AgentLoopWorker:
             sampling_params["top_p"] = config.val_kwargs.top_p
             sampling_params["top_k"] = config.val_kwargs.top_k
             sampling_params["temperature"] = config.val_kwargs.temperature
+        else:
+            # R2 explorer runs can override sampling params per generated sub-batch.
+            for key in ("temperature", "top_p", "top_k"):
+                if key in batch.meta_info:
+                    sampling_params[key] = batch.meta_info[key]
 
         # by default, we assume it's a single turn agent
         if "agent_name" not in batch.non_tensor_batch:

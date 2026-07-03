@@ -1101,8 +1101,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         data.meta_info["micro_batch_size"] = config_source.log_prob_micro_batch_size_per_gpu
         data.meta_info["max_token_len"] = config_source.log_prob_max_token_len_per_gpu
         data.meta_info["use_dynamic_bsz"] = config_source.log_prob_use_dynamic_bsz
-        data.meta_info["temperature"] = self.config.rollout.temperature
+        data.meta_info["temperature"] = data.meta_info.get("temperature", self.config.rollout.temperature)
         data.meta_info.setdefault("pad_token_id", self.tokenizer.pad_token_id)
+        if data.meta_info.get("compute_rfpo_step_embeds", False):
+            delimiter_texts = data.meta_info.pop(
+                "rfpo_delimiter_texts", ["\n", ".", ";", ":", "Therefore", "Thus", "So", "Step"]
+            )
+            delimiter_token_ids = set()
+            for text in delimiter_texts:
+                token_ids = self.tokenizer.encode(str(text), add_special_tokens=False)
+                delimiter_token_ids.update(int(token_id) for token_id in token_ids)
+            data.meta_info["rfpo_delimiter_token_ids"] = sorted(delimiter_token_ids)
         # perform recompute log_prob
         calculate_entropy = not is_lora
         with self.ulysses_sharding_manager:
@@ -1118,6 +1127,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 tensors["sum_pi_squared"] = outputs["sum_pi_squared"]
             if "rank_eff" in outputs:
                 tensors["rank_eff"] = outputs["rank_eff"]
+            if "rfpo_step_embeds" in outputs:
+                tensors["rfpo_step_embeds"] = outputs["rfpo_step_embeds"]
+            if "rfpo_step_mask" in outputs:
+                tensors["rfpo_step_mask"] = outputs["rfpo_step_mask"]
             output = DataProto.from_dict(
                 tensors=tensors,
                 meta_info={"temperature": self.config.rollout.temperature},

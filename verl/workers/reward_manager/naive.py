@@ -27,7 +27,7 @@ from verl.workers.reward_manager.abstract import AbstractRewardManager
 class NaiveRewardManager(AbstractRewardManager):
     """The reward manager."""
 
-    def __init__(self, tokenizer, num_examine, compute_score=None, reward_fn_key="data_source") -> None:
+    def __init__(self, tokenizer, num_examine=0, compute_score=None, reward_fn_key="data_source", config=None, **kwargs) -> None:
         """
         Initialize the NaiveRewardManager instance.
 
@@ -45,6 +45,17 @@ class NaiveRewardManager(AbstractRewardManager):
         self.enable_manifold_health_reward = False
         self.manifold_alpha = 0.0
         self.manifold_rank_base = 1.0
+        self.config = config
+        self.gsm8k_cfg = {}
+        if config is not None and hasattr(config, "reward"):
+            self.gsm8k_cfg = dict(config.reward.get("gsm8k", {}))
+        from verl.workers.reward_manager.rfpo import RicciFrontierReward
+
+        rfpo_cfg = config.reward.get("rfpo", {}) if config is not None and hasattr(config, "reward") else {}
+        r2_cfg = config.reward.get("r2_grpo", {}) if config is not None and hasattr(config, "reward") else {}
+        self.r2_grpo_enabled = bool(r2_cfg.get("enable", False))
+        self.r2_reward_legacy = self.r2_grpo_enabled and r2_cfg.get("mode", "diagnostic") == "reward_legacy"
+        self.rfpo_reward = RicciFrontierReward(rfpo_cfg)
 
     @staticmethod
     def calculate_spectral_efficiency(h: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -74,6 +85,8 @@ class NaiveRewardManager(AbstractRewardManager):
         reward_extra_info = defaultdict(list)
 
         already_print_data_sources = {}
+        task_rewards = []
+        valid_response_lengths = []
 
         for i in range(len(data)):
             data_item = data[i]  # DataProtoItem
@@ -95,7 +108,9 @@ class NaiveRewardManager(AbstractRewardManager):
 
             ground_truth = data_item.non_tensor_batch["reward_model"]["ground_truth"]
             data_source = data_item.non_tensor_batch[self.reward_fn_key]
-            extra_info = data_item.non_tensor_batch.get("extra_info", {})
+            extra_info = dict(data_item.non_tensor_batch.get("extra_info", {}))
+            if self.gsm8k_cfg:
+                extra_info["gsm8k"] = self.gsm8k_cfg
             num_turns = data_item.non_tensor_batch.get("__num_turns__", None)
             rollout_reward_scores = data_item.non_tensor_batch.get("reward_scores", {})
             extra_info["num_turns"] = num_turns
@@ -135,6 +150,8 @@ class NaiveRewardManager(AbstractRewardManager):
                     reward_extra_info["spectral_reward"].append(spectral_reward)
                     reward_extra_info["score_base"].append(float(score) if not isinstance(score, dict) else score["score"])
 
+            task_rewards.append(float(reward))
+            valid_response_lengths.append(int(valid_response_length.item() if torch.is_tensor(valid_response_length) else valid_response_length))
             reward_tensor[i, valid_response_length - 1] = reward
 
             if data_source not in already_print_data_sources:
@@ -150,6 +167,19 @@ class NaiveRewardManager(AbstractRewardManager):
                         print(f"[{key}]", value)
                 else:
                     print("[score]", score)
+
+        if task_rewards:
+            task_scores = torch.tensor(task_rewards, dtype=torch.float32)
+            group_ids = data.non_tensor_batch.get("uid", None)
+            rfpo_result = self.rfpo_reward.compute(data, task_scores=task_scores, group_ids=group_ids)
+            allow_rfpo_additive = not self.r2_grpo_enabled or self.r2_reward_legacy
+            for i, shaped in enumerate(rfpo_result.reward.cpu().tolist()):
+                if allow_rfpo_additive and shaped != 0.0:
+                    reward_tensor[i, valid_response_lengths[i] - 1] += float(shaped)
+            for key, value in rfpo_result.metrics.items():
+                reward_extra_info[key].extend(value.detach().cpu().tolist())
+            reward_extra_info["score_base"].extend(task_scores.cpu().tolist())
+            reward_extra_info["score_total"].extend(reward_tensor.sum(dim=-1).cpu().tolist())
 
         if return_dict:
             return {

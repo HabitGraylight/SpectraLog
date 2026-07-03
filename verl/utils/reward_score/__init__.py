@@ -44,7 +44,11 @@ def default_compute_score(
     if data_source == "openai/gsm8k":
         from . import gsm8k
 
-        res = gsm8k.compute_score(solution_str, ground_truth)
+        gsm8k_cfg = (extra_info or {}).get("gsm8k", {})
+        method = gsm8k_cfg.get("method", (extra_info or {}).get("gsm8k_method", "strict"))
+        format_score = float(gsm8k_cfg.get("format_score", (extra_info or {}).get("gsm8k_format_score", 0.0)))
+        score = float(gsm8k_cfg.get("score", (extra_info or {}).get("gsm8k_score", 1.0)))
+        res = gsm8k.compute_score(solution_str, ground_truth, method=method, format_score=format_score, score=score)
     elif data_source in ["lighteval/MATH", "DigitalLearningGmbH/MATH-lighteval", "HuggingFaceH4/MATH-500"]:
         from . import math_reward
 

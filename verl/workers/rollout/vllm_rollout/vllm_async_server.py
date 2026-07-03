@@ -632,7 +632,7 @@ class vLLMHttpServer:
             if self.lora_as_adapter:
                 sleep_level = 1
             else:
-                sleep_level = 2
+                sleep_level = int(os.getenv("VERL_VLLM_SLEEP_LEVEL", "2"))
             await self.engine.collective_rpc("sleep", kwargs={"level": sleep_level})
 
             # clear encoder cache: https://github.com/vllm-project/vllm/pull/33452

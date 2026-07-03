@@ -76,6 +76,149 @@ manifold_health:
   # Recommended range: 0.05 to 0.2
   alpha: 0.0
 
+# RFPO: Ricci Frontier Policy Optimization reward shaping
+rfpo:
+  enable: false
+  # Phase 0 default: collect diagnostics without changing reward.
+  diagnostic_only: true
+  beta: 0.05
+  lambda_invalid: 0.05
+  gamma_degen: 0.0
+  group_uncertainty_floor: 0.0
+  max_steps: 12
+  min_step_tokens: 4
+  success_bank_size: 4096
+  recent_bank_size: 1024
+  curvature_bank_size: 4096
+  min_success_bank_size: 128
+  min_curvature_bank_size: 32
+  bank_warmup_steps: 0
+  local_bank_sample: 256
+  recent_bank_sample: 128
+  delimiter_texts: ["\n", ".", ";", ":", "Therefore", "Thus", "So", "Step"]
+  knn_k: 4
+  q_low: 0.2
+  q_high: 0.8
+  kappa_low: -0.5
+  kappa_high: 0.5
+  kappa_q_low: 0.1
+  kappa_q_high: 0.9
+  sinkhorn_iters: 12
+  sinkhorn_epsilon: 0.05
+  success_threshold: 0.5
+
+# R2-GRPO: Ricci-regulated advantage modulation.
+r2_grpo:
+  enable: false
+  mode: diagnostic  # diagnostic | advantage_modulation | explorer_only | reward_legacy
+  beta_positive: 0.03
+  lambda_invalid: 0.05
+  weight_min: 1.0
+  weight_max: 1.05
+  warmup_steps: 100
+  use_negative_invalid_weight: false
+  compute_ricci: true
+  require_ricci_valid: true
+  ricci_valid_fallback: 1.0
+  quality_gate: false
+  quality_min_delta: 0.0
+  quality_min_score: null
+  suppress_bad_explore: false
+  bad_explore_weight: 0.0
+  penalize_bad_offmanifold: false
+  bad_offmanifold_weight: 0.0
+  bad_offmanifold_score_max: 0.0
+  bad_offmanifold_invalid_min: 0.5
+  contrastive_ricci_enable: false
+  contrastive_frontier_bonus: 0.04
+  contrastive_frontier_min: 0.45
+  contrastive_off_lambda: 0.20
+  contrastive_invalid_min: 0.35
+  contrastive_score_max: 0.0
+  contrastive_delta_max: -0.000001
+  contrastive_start_step: 0
+  contrastive_continuous_frontier: false
+  contrastive_length_guard: false
+  contrastive_clip_ratio: 0.98
+  contrastive_length_penalty: 0.0
+  novelty_bonus_enable: false
+  novelty_min_gap: 0.0
+  novelty_bonus: 0.0
+  novelty_ricci_min: 0.0
+  adaptive_ricci_enable: false
+  adaptive_start_step: 0
+  adaptive_ramp_steps: 1
+  adaptive_success_threshold: 1.1
+  adaptive_success_ramp: 0.1
+  adaptive_final_fallback: 1.0
+  frontier_expansion_enable: false
+  frontier_expansion_alpha: 0.0
+  frontier_expansion_start_step: 0
+  frontier_expansion_ramp_steps: 1
+  frontier_expansion_max_abs: 1.0
+  frontier_expansion_center_by_group: true
+  frontier_expansion_normalize: false
+  frontier_expansion_apply_to_all: true
+  frontier_expansion_explore_scale: 1.0
+  frontier_trust_region_enable: false
+  frontier_trust_use_trust_advantage: true
+  frontier_trust_min_progress: 0.0
+  frontier_trust_progress_penalty: 0.20
+  frontier_trust_length_penalty: 0.10
+  frontier_trust_off_drift_penalty: 0.20
+  frontier_trust_curvature_penalty: 0.10
+  adaptive_trust_enable: false
+  adaptive_trust_ema_beta: 0.92
+  adaptive_trust_alpha_min: 0.08
+  adaptive_trust_alpha_max: 0.22
+  adaptive_trust_success_mid: 0.18
+  adaptive_trust_success_width: 0.18
+  adaptive_trust_gate_mid: 0.55
+  adaptive_trust_gate_width: 0.25
+  adaptive_trust_progress_mid: 0.10
+  adaptive_trust_progress_width: 0.18
+  adaptive_trust_target_length_clip: 0.25
+  adaptive_trust_target_off_drift: 0.10
+  adaptive_trust_target_curvature: 0.16
+  adaptive_trust_pressure_width: 0.20
+  adaptive_trust_max_pressure: 1.50
+  adaptive_trust_pressure_gate_enable: false
+  adaptive_trust_pressure_gate_strength: 0.70
+  adaptive_trust_pressure_gate_floor: 0.35
+  adaptive_trust_len_pressure_weight: 0.25
+  adaptive_trust_off_pressure_weight: 0.35
+  adaptive_trust_curv_pressure_weight: 0.40
+  gap_max: 2.0
+  normalize_gap: true
+  stopgrad_weight: true
+
+# R2-GRPO explorer policy. First implementation keeps this diagnostic until rollout mixing is wired.
+explorer:
+  enable: false
+  type: policy_reference_delta
+  num_normal_per_prompt: 6
+  num_explore_per_prompt: 2
+  gamma: 0.15
+  temperature: 1.0
+  top_p: 0.95
+  kl_cap: 0.1
+  fallback_to_policy: true
+  record_behavior_logprob: true
+  use_behavior_logprob_as_old_logprob: true
+  ricci_scheduler_enable: false
+  scheduler_ema: 0.8
+  frontier_low: 0.25
+  off_high: 0.35
+  core_high: 0.55
+  temperature_step: 0.08
+  min_temperature: 0.85
+  max_temperature: 1.25
+  top_p_step: 0.03
+  min_top_p: 0.90
+  max_top_p: 1.0
+  increase_explore_on_core: false
+  max_num_explore_per_prompt: 2
+
 # SpectraLog: response and effective-rank logging
 response_logging:
   # Enable JSONL logging for prompt/response/rank_eff

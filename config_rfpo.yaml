@@ -1,0 +1,40 @@
+# RFPO 配置文件
+# Phase 0 默认只记录诊断指标，不改变 reward。
+
+actor_rollout_ref:
+  actor:
+    spectral_lambda: 0.0
+    spectral_dynamic_lambda: false
+
+reward:
+  manifold_health:
+    enable: false
+    alpha: 0.0
+  rfpo:
+    enable: true
+    diagnostic_only: true
+    beta: 0.05
+    lambda_invalid: 0.05
+    gamma_degen: 0.0
+    max_steps: 12
+    min_step_tokens: 4
+    success_bank_size: 4096
+    recent_bank_size: 1024
+    min_success_bank_size: 128
+    bank_warmup_steps: 0
+    local_bank_sample: 256
+    knn_k: 4
+    q_low: 0.2
+    q_high: 0.8
+    kappa_low: -0.5
+    kappa_high: 0.5
+    sinkhorn_iters: 12
+    sinkhorn_epsilon: 0.05
+    success_threshold: 0.5
+  response_logging:
+    enable: true
+    path: null
+    max_records: 0
+
+trainer:
+  test_freq: 10

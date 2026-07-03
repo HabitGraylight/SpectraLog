@@ -467,6 +467,61 @@ class DataParallelPPOActor(BasePPOActor):
         spectral_entropy = -torch.sum(probs * torch.log(probs), dim=-1)
         return torch.exp(spectral_entropy)
 
+    @staticmethod
+    def _extract_rfpo_step_embeddings_batch(
+        response_ids: torch.Tensor,
+        response_mask: torch.Tensor,
+        hidden_states: torch.Tensor,
+        max_steps: int = 12,
+        min_step_tokens: int = 4,
+        delimiter_token_ids: set[int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pool response hidden states into rule-delimited reasoning steps, with token-window fallback."""
+        if hidden_states.dim() != 3:
+            raise ValueError(f"Expected hidden states [B, L, D], got {tuple(hidden_states.shape)}")
+        bsz, _, hidden_size = hidden_states.shape
+        step_embeds = hidden_states.new_zeros((bsz, max_steps, hidden_size))
+        step_mask = torch.zeros((bsz, max_steps), dtype=torch.bool, device=hidden_states.device)
+        delimiter_token_ids = delimiter_token_ids or set()
+
+        def fallback_windows(valid_idx: torch.Tensor) -> list[torch.Tensor]:
+            num_steps = min(max_steps, max(1, (valid_idx.numel() + max(min_step_tokens, 1) - 1) // max(min_step_tokens, 1)))
+            return list(torch.chunk(valid_idx, num_steps))
+
+        response_mask = response_mask.bool()
+        for i in range(bsz):
+            valid_idx = torch.nonzero(response_mask[i], as_tuple=False).flatten()
+            if valid_idx.numel() == 0:
+                continue
+
+            segments = []
+            start = 0
+            if delimiter_token_ids:
+                valid_ids = response_ids[i, valid_idx].detach().cpu().tolist()
+                for offset, token_id in enumerate(valid_ids):
+                    if int(token_id) in delimiter_token_ids:
+                        segment = valid_idx[start : offset + 1]
+                        if segment.numel() >= min_step_tokens:
+                            segments.append(segment)
+                            start = offset + 1
+                tail = valid_idx[start:]
+                if tail.numel() >= min_step_tokens:
+                    segments.append(tail)
+
+            if not segments:
+                segments = fallback_windows(valid_idx)
+            elif len(segments) > max_steps:
+                merged_idx = torch.cat(segments, dim=0)
+                segments = fallback_windows(merged_idx)
+
+            for j, idx in enumerate(segments[:max_steps]):
+                if idx.numel() == 0:
+                    continue
+                pooled = hidden_states[i, idx].float().mean(dim=0)
+                step_embeds[i, j] = torch.nn.functional.normalize(pooled, dim=0).to(hidden_states.dtype)
+                step_mask[i, j] = True
+        return step_embeds, step_mask
+
     def _compute_loss_grad_norm(self, loss: torch.Tensor) -> torch.Tensor:
         """Compute L2 norm of gradients for a loss without touching .grad buffers."""
         params = [p for p in self.actor_module.parameters() if p.requires_grad]
@@ -545,10 +600,16 @@ class DataParallelPPOActor(BasePPOActor):
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         use_dynamic_bsz = data.meta_info["use_dynamic_bsz"]
         compute_rank_eff = data.meta_info.get("compute_rank_eff", False)
+        compute_rfpo_step_embeds = data.meta_info.get("compute_rfpo_step_embeds", False)
+        rfpo_max_steps = int(data.meta_info.get("rfpo_max_steps", 12))
+        rfpo_min_step_tokens = int(data.meta_info.get("rfpo_min_step_tokens", 4))
+        rfpo_delimiter_token_ids = {int(x) for x in data.meta_info.get("rfpo_delimiter_token_ids", [])}
         pad_token_id = data.meta_info.get("pad_token_id", 0)
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
+        if compute_rfpo_step_embeds and "response_mask" in data.batch:
+            select_keys.append("response_mask")
         non_tensor_select_keys = ["multi_modal_inputs"] if has_multi_modal_inputs else []
         if self.use_prefix_grouper:
             select_keys += [k for k in ["prompts", "response_mask"] if k in data.batch]
@@ -567,6 +628,8 @@ class DataParallelPPOActor(BasePPOActor):
         entropy_lst = []
         sum_pi_squared_lst = []
         rank_eff_lst = []
+        rfpo_step_embeds_lst = []
+        rfpo_step_mask_lst = []
         for micro_batch in micro_batches:
             micro_batch = micro_batch.to(get_device_id())
             model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch, "pad_token_id": pad_token_id}
@@ -575,7 +638,7 @@ class DataParallelPPOActor(BasePPOActor):
                     model_inputs,
                     temperature=temperature,
                     calculate_entropy=calculate_entropy,
-                    return_hidden_states=compute_rank_eff,
+                    return_hidden_states=compute_rank_eff or compute_rfpo_step_embeds,
                 )
             log_probs_lst.append(outputs["log_probs"])
             if calculate_entropy:
@@ -584,6 +647,20 @@ class DataParallelPPOActor(BasePPOActor):
                 sum_pi_squared_lst.append(outputs["sum_pi_squared"])
             if compute_rank_eff and "hidden_states" in outputs:
                 rank_eff_lst.append(self._calculate_spectral_efficiency_batch(outputs["hidden_states"].float()))
+            if compute_rfpo_step_embeds and "hidden_states" in outputs:
+                response_mask = micro_batch.batch.get(
+                    "response_mask", micro_batch.batch["attention_mask"][:, -outputs["hidden_states"].size(1) :]
+                )
+                step_embeds, step_mask = self._extract_rfpo_step_embeddings_batch(
+                    response_ids=micro_batch.batch["responses"],
+                    response_mask=response_mask,
+                    hidden_states=outputs["hidden_states"],
+                    max_steps=rfpo_max_steps,
+                    min_step_tokens=rfpo_min_step_tokens,
+                    delimiter_token_ids=rfpo_delimiter_token_ids,
+                )
+                rfpo_step_embeds_lst.append(step_embeds)
+                rfpo_step_mask_lst.append(step_mask)
 
         log_probs = torch.concat(log_probs_lst, dim=0)
         if calculate_entropy:
@@ -592,6 +669,9 @@ class DataParallelPPOActor(BasePPOActor):
             sum_pi_squared = torch.concat(sum_pi_squared_lst, dim=0)
         if rank_eff_lst:
             rank_eff = torch.concat(rank_eff_lst, dim=0)
+        if rfpo_step_embeds_lst:
+            rfpo_step_embeds = torch.concat(rfpo_step_embeds_lst, dim=0)
+            rfpo_step_mask = torch.concat(rfpo_step_mask_lst, dim=0)
 
         if use_dynamic_bsz:
             log_probs = restore_dynamic_batch(log_probs, batch_idx_list)
@@ -601,6 +681,9 @@ class DataParallelPPOActor(BasePPOActor):
                 sum_pi_squared = restore_dynamic_batch(sum_pi_squared, batch_idx_list)
             if rank_eff_lst:
                 rank_eff = restore_dynamic_batch(rank_eff, batch_idx_list)
+            if rfpo_step_embeds_lst:
+                rfpo_step_embeds = restore_dynamic_batch(rfpo_step_embeds, batch_idx_list)
+                rfpo_step_mask = restore_dynamic_batch(rfpo_step_mask, batch_idx_list)
 
         outputs = {"log_probs": log_probs}
         if calculate_entropy:
@@ -609,6 +692,9 @@ class DataParallelPPOActor(BasePPOActor):
             outputs["sum_pi_squared"] = sum_pi_squared
         if rank_eff_lst:
             outputs["rank_eff"] = rank_eff
+        if rfpo_step_embeds_lst:
+            outputs["rfpo_step_embeds"] = rfpo_step_embeds.detach().to(torch.float16)
+            outputs["rfpo_step_mask"] = rfpo_step_mask.detach()
         return outputs
 
     @GPUMemoryLogger(role="dp actor", logger=logger)

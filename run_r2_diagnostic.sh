@@ -1,0 +1,21 @@
+#!/bin/bash
+# R2-GRPO Stage 0 diagnostic run. Ricci is diagnostic-only; reward/score_total stays task-only.
+set -euo pipefail
+set -x
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="$SCRIPT_DIR/.pydeps/hfhub_only:$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-5}
+export WANDB_PROJECT=${WANDB_PROJECT:-"r2_grpo_qwen3_0.6b_gsm8k"}
+export WANDB_MODE=${WANDB_MODE:-online}
+
+SFT_MODEL_PATH=${SFT_MODEL_PATH:-"/root/workspace/ft/qwen3-0.6b-cold-start-sft"}
+TRAIN_DATA=${TRAIN_DATA:-"/root/data/gsm8k/train.parquet"}
+TEST_DATA=${TEST_DATA:-"/root/data/gsm8k/test.parquet"}
+OUTPUT_DIR=${OUTPUT_DIR:-"$SCRIPT_DIR/outputs/r2_diagnostic_seed123"}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-"r2_diagnostic_seed123"}
+
+mkdir -p "$OUTPUT_DIR" "$OUTPUT_DIR/response_logs"
+
+python3 -m verl.trainer.main_ppo     algorithm.adv_estimator=grpo     trainer.val_before_train=False     data.train_files=$TRAIN_DATA     data.val_files=$TEST_DATA     data.train_batch_size=8     data.train_max_samples=128     data.val_max_samples=64     data.seed=123     data.max_prompt_length=512     data.max_response_length=1024     data.filter_overlong_prompts=True     data.truncation='error'     data.shuffle=False     actor_rollout_ref.model.path=$SFT_MODEL_PATH     actor_rollout_ref.actor.optim.lr=1e-6     actor_rollout_ref.model.enable_gradient_checkpointing=True     actor_rollout_ref.actor.ppo_mini_batch_size=8     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1     actor_rollout_ref.actor.use_kl_loss=True     actor_rollout_ref.actor.kl_loss_coef=0.001     actor_rollout_ref.actor.kl_loss_type=low_var_kl     actor_rollout_ref.actor.entropy_coeff=0     actor_rollout_ref.actor.fsdp_config.param_offload=False     actor_rollout_ref.actor.fsdp_config.optimizer_offload=True     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1     actor_rollout_ref.rollout.tensor_model_parallel_size=1     actor_rollout_ref.rollout.name=vllm     actor_rollout_ref.rollout.gpu_memory_utilization=0.35     actor_rollout_ref.rollout.max_model_len=2048     actor_rollout_ref.rollout.n=4     actor_rollout_ref.rollout.load_format=safetensors     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1     actor_rollout_ref.ref.fsdp_config.param_offload=False     algorithm.use_kl_in_reward=False     trainer.critic_warmup=0     trainer.logger='["console","wandb"]'     trainer.project_name='r2_grpo_qwen3_0.6b_gsm8k'     trainer.experiment_name=$EXPERIMENT_NAME     trainer.n_gpus_per_node=1     trainer.nnodes=1     trainer.save_freq=1000     trainer.test_freq=10     trainer.total_epochs=1     trainer.default_local_dir=$OUTPUT_DIR     trainer.resume_mode=disable     actor_rollout_ref.actor.spectral_lambda=0.0     actor_rollout_ref.actor.spectral_dynamic_lambda=false     reward.manifold_health.enable=false     reward.manifold_health.alpha=0.0     reward.rfpo.enable=false     reward.rfpo.diagnostic_only=true     reward.rfpo.beta=0.0     reward.rfpo.lambda_invalid=0.0     reward.rfpo.max_steps=12     reward.rfpo.min_step_tokens=4     reward.rfpo.min_success_bank_size=128     reward.rfpo.recent_bank_sample=128     reward.rfpo.curvature_bank_size=4096     reward.r2_grpo.enable=true     reward.r2_grpo.mode=diagnostic     reward.r2_grpo.beta_positive=0.03     reward.r2_grpo.weight_max=1.0     reward.r2_grpo.warmup_steps=0     reward.r2_grpo.use_negative_invalid_weight=false     reward.explorer.enable=false     reward.explorer.num_normal_per_prompt=4     reward.explorer.num_explore_per_prompt=0     reward.response_logging.enable=true     reward.response_logging.path=$OUTPUT_DIR/response_logs/responses_r2_diagnostic.jsonl     reward.response_logging.max_records=0     "$@"

@@ -276,6 +276,13 @@ class RewardLoopManager:
 
     def __init__(self, config: DictConfig, rm_resource_pool: RayResourcePool = None):
         self.config = config
+        from verl.workers.reward_manager.rfpo import RicciFrontierReward
+
+        rfpo_cfg = self.config.reward.get("rfpo", {})
+        r2_cfg = self.config.reward.get("r2_grpo", {})
+        self.r2_grpo_enabled = bool(r2_cfg.get("enable", False))
+        self.r2_reward_legacy = self.r2_grpo_enabled and r2_cfg.get("mode", "diagnostic") == "reward_legacy"
+        self.rfpo_reward = RicciFrontierReward(rfpo_cfg)
         if self.config.reward.reward_model.enable:
             self.reward_model_manager = RewardModelManager(config.reward.reward_model, rm_resource_pool)
             self.reward_router_address = self.reward_model_manager.get_router_address()
@@ -319,19 +326,33 @@ class RewardLoopManager:
 
         # compute rm score
         scores = [item["reward_score"] for item in outputs_flat]
+        task_scores = torch.tensor(scores, dtype=torch.float32)
+        group_ids = data.non_tensor_batch.get("uid", None)
+        rfpo_result = self.rfpo_reward.compute(data, task_scores=task_scores, group_ids=group_ids)
+        if self.r2_grpo_enabled and not self.r2_reward_legacy:
+            final_scores = task_scores
+        else:
+            final_scores = task_scores + rfpo_result.reward.cpu()
+
         prompt_length = data.batch["prompts"].size(1)
         valid_response_length = data.batch["attention_mask"][:, prompt_length:].sum(dim=1)
         rm_scores = torch.zeros_like(data.batch["responses"], dtype=torch.float32)
-        rm_scores[torch.arange(rm_scores.size(0)), valid_response_length - 1] = torch.tensor(
-            scores, dtype=torch.float32
-        )
+        rm_scores[torch.arange(rm_scores.size(0)), valid_response_length - 1] = final_scores
         batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
 
         reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
-        reward_extra_keys = list(reward_extra_infos[0].keys())
+        reward_extra_keys = list(reward_extra_infos[0].keys()) if reward_extra_infos else []
         non_tensor_batch = {}
         for key in reward_extra_keys:
             non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+
+        for key, value in rfpo_result.metrics.items():
+            reward_extra_keys.append(key)
+            non_tensor_batch[key] = value.detach().cpu().numpy()
+        for key, value in {"score_base": task_scores, "score_total": final_scores}.items():
+            if key not in reward_extra_keys:
+                reward_extra_keys.append(key)
+            non_tensor_batch[key] = value.cpu().numpy()
 
         if self.reward_model_manager is not None:
             self.reward_model_manager.sleep()

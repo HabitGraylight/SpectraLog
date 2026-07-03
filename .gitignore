@@ -7,3 +7,18 @@ __pycache__/
 venv/
 .env
 .DS_Store
+
+# Training artifacts (checkpoints, logs) — too large for git, keep local
+outputs/
+wandb/
+.pydeps/
+
+# Model / checkpoint binaries
+*.pt
+*.bin
+*.safetensors
+*.ckpt
+*.wandb
+
+# Local run scratch
+*.log

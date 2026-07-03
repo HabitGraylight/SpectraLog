@@ -34,6 +34,7 @@ class NaiveRewardManager(RewardManagerBase):
         self.is_async_reward_score = inspect.iscoroutinefunction(self.compute_score)
         self.reward_router_address = reward_router_address
         self.reward_model_tokenizer = reward_model_tokenizer
+        self.gsm8k_cfg = dict(self.config.reward.get("gsm8k", {}))
         manifold_cfg = self.config.reward.get("manifold_health", {})
         self.enable_manifold_health_reward = manifold_cfg.get("enable", False)
         self.manifold_alpha = float(manifold_cfg.get("alpha", 0.0))
@@ -92,7 +93,9 @@ class NaiveRewardManager(RewardManagerBase):
 
         data_source = data_item.non_tensor_batch["data_source"]
         ground_truth = data_item.non_tensor_batch["reward_model"]["ground_truth"]
-        extra_info = data_item.non_tensor_batch.get("extra_info", {})
+        extra_info = dict(data_item.non_tensor_batch.get("extra_info", {}))
+        if self.gsm8k_cfg:
+            extra_info["gsm8k"] = self.gsm8k_cfg
         tool_extra_fields = data_item.non_tensor_batch.get("tool_extra_fields", None)
         if tool_extra_fields is not None:
             extra_info.update(tool_extra_fields.items())
